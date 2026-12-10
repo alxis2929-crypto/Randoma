@@ -1,0 +1,2 @@
+aiogram3.13.1
+aiosqlite0.20.0

@@ -1,0 +1,433 @@
+import asyncio
+import logging
+import os
+import random
+from datetime import datetime, timezone, timedelta
+
+import aiosqlite
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.filters import Command
+from aiogram.types import (
+ChatPermissions,
+InlineKeyboardMarkup,
+InlineKeyboardButton,
+)
+from aiogram.exceptions import TelegramBadRequest
+
+─── КОНФИГ ──────────────────────────────────────────────────────────────────
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9113967344:AAGM5oiROhl8l_-yM_i1LXFYRIVGXZVGqY4
+")
+DB_PATH = "contest_bot.db"
+
+CAPTCHA_COOLDOWN = timedelta(weeks=3) # капча раз в 3 недели на человека
+CAPTCHA_TIMEOUT = 120 # секунд на прохождение капчи
+GIVEAWAY_DURATION = 3600 # длительность конкурса в секундах (1 час)
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+EMOJI_POOL = ["🍎", "🍌", "🍇", "🍉", "🍓", "🍒", "🍑", "🍍", "🥝", "🍋"]
+
+─── БАЗА ДАННЫХ ─────────────────────────────────────────────────────────────
+async def init_db():
+async with aiosqlite.connect(DB_PATH) as db:
+await db.execute("""
+CREATE TABLE IF NOT EXISTS captcha (
+user_id INTEGER PRIMARY KEY,
+verified_at TEXT
+)
+""")
+await db.execute("""
+CREATE TABLE IF NOT EXISTS giveaways (
+id INTEGER PRIMARY KEY AUTOINCREMENT,
+chat_id INTEGER,
+message_id INTEGER,
+prize TEXT,
+created_at TEXT,
+ends_at TEXT,
+finished INTEGER DEFAULT 0
+)
+""")
+await db.execute("""
+CREATE TABLE IF NOT EXISTS participants (
+giveaway_id INTEGER,
+user_id INTEGER,
+PRIMARY KEY (giveaway_id, user_id)
+)
+""")
+await db.commit()
+
+async def is_verified(user_id: int) -> bool:
+"""Прошёл ли капчу за последние 3 недели."""
+now = datetime.now(timezone.utc)
+async with aiosqlite.connect(DB_PATH) as db:
+async with db.execute(
+"SELECT verified_at FROM captcha WHERE user_id = ?", (user_id,)
+) as cur:
+row = await cur.fetchone()
+if not row:
+return False
+verified = datetime.fromisoformat(row[0])
+return (now - verified) < CAPTCHA_COOLDOWN
+
+async def mark_verified(user_id: int):
+now = datetime.now(timezone.utc).isoformat()
+async with aiosqlite.connect(DB_PATH) as db:
+await db.execute(
+"INSERT OR REPLACE INTO captcha (user_id, verified_at) VALUES (?, ?)",
+(user_id, now),
+)
+await db.commit()
+
+def humanize(delta: timedelta) -> str:
+total = int(delta.total_seconds())
+d, rem = divmod(total, 86400)
+h, rem = divmod(rem, 3600)
+m = rem // 60
+return f"{d} дн. {h} ч. {m} мин."
+
+─── КАПЧА ───────────────────────────────────────────────────────────────────
+async def send_captcha(chat_id: int, user: types.User, reply_to: int | None = None):
+"""Отправляет пользователю эмодзи-капчу. Возвращает message_id."""
+correct = random.choice(EMOJI_POOL)
+wrong = random.sample([e for e in EMOJI_POOL if e != correct], 3)
+options = wrong + [correct]
+random.shuffle(options)
+
+buttons = [
+InlineKeyboardButton(
+text=emoji,
+callback_data=f"cap:{user.id}:{correct}"
+)
+for emoji in options
+ ]
+kb = InlineKeyboardMarkup(inline_keyboard=[buttons])
+
+msg = await bot.send_message(
+chat_id,
+f"🤖 {user.full_name}, докажи, что ты человек:\n"
+f"нажми на {correct}. У тебя {CAPTCHA_TIMEOUT} секунд.",
+reply_markup=kb,
+parse_mode="Markdown",
+reply_to_message_id=reply_to,
+)
+return msg.message_id
+
+async def captcha_timeout_task(chat_id: int, user_id: int, message_id: int):
+"""Кикает, если капча не пройдена."""
+await asyncio.sleep(CAPTCHA_TIMEOUT)
+if await is_verified(user_id):
+return
+try:
+await bot.ban_chat_member(chat_id, user_id)
+await bot.unban_chat_member(chat_id, user_id)
+await bot.delete_message(chat_id, message_id)
+logging.info(f"Кикнут {user_id} из {chat_id} — капча не пройдена")
+except TelegramBadRequest as e:
+logging.error(f"Не смог кикнуть {user_id}: {e}")
+
+@dp.message(F.new_chat_members)
+async def on_join(message: types.Message):
+if message.chat.type != "supergroup":
+return
+for user in message.new_chat_members:
+if user.is_bot:
+continue
+if await is_verified(user.id):
+continue
+try:
+await bot.restrict_chat_member(
+message.chat.id, user.id,
+permissions=ChatPermissions(can_send_messages=False),
+)
+except TelegramBadRequest as e:
+logging.error(f"Не ограничил {user.id}: {e}")
+continue
+msg_id = await send_captcha(message.chat.id, user)
+asyncio.create_task(
+captcha_timeout_task(message.chat.id, user.id, msg_id)
+)
+
+@dp.callback_query(F.data.startswith("cap:"))
+async def on_captcha(callback: types.CallbackQuery):
+_, uid_str, correct = callback.data.split(":")
+uid = int(uid_str)
+
+if callback.from_user.id != uid:
+await callback.answer("❌ Это не твоя капча!", show_alert=True)
+return
+
+clicked = callback.message.reply_markup.inline_keyboard
+# определяем, что нажали, по тексту кнопки
+clicked_emoji = None
+for row in clicked:
+for btn in row:
+if btn.callback_data == callback.data:
+clicked_emoji = btn.text
+break
+
+if clicked_emoji == correct:
+await mark_verified(uid)
+try:
+await bot.restrict_chat_member(
+callback.message.chat.id, uid,
+permissions=ChatPermissions(
+can_send_messages=True,
+can_send_media_messages=True,
+can_send_other_messages=True,
+can_add_web_page_previews=True,
+),
+)
+except TelegramBadRequest as e:
+logging.error(f"Не снял ограничения с {uid}: {e}")
+try:
+await callback.message.delete()
+except TelegramBadRequest:
+pass
+await callback.answer("✅ Капча пройдена! Теперь можешь участвовать в конкурсах.")
+else:
+await callback.answer("❌ Неверно! Попробуй ещё раз.", show_alert=True)
+
+─── КОНКУРСЫ ────────────────────────────────────────────────────────────────
+@dp.message(Command("giveaway"))
+async def cmd_giveaway(message: types.Message):
+# только админ группы
+member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+if member.status not in ("administrator", "creator"):
+await message.reply("⚠️ Только администратор может запускать конкурсы.")
+return
+
+# формат: /giveaway Приз | 60 (минуты опционально)
+args = message.text.split(maxsplit=1)
+if len(args) < 2:
+await message.reply(
+"🎁 Формат: /giveaway Приз или /giveaway Приз | 30\n"
+"Где 30 — длительность в минутах (по умолчанию 60).",
+parse_mode="Markdown",
+)
+return
+
+payload = args[1]
+minutes = GIVEAWAY_DURATION // 60
+if "|" in payload:
+prize, dur = payload.rsplit("|", 1)
+prize = prize.strip()
+try:
+minutes = int(dur.strip())
+except ValueError:
+minutes = GIVEAWAY_DURATION // 60
+else:
+prize = payload.strip()
+
+now = datetime.now(timezone.utc)
+ends_at = now + timedelta(minutes=minutes)
+
+async with aiosqlite.connect(DB_PATH) as db:
+cur = await db.execute(
+"INSERT INTO giveaways (chat_id, message_id, prize, created_at, ends_at) "
+"VALUES (?, 0, ?, ?, ?)",
+(message.chat.id, prize, now.isoformat(), ends_at.isoformat()),
+)
+gid = cur.lastrowid
+await db.commit()
+
+kb = InlineKeyboardMarkup(inline_keyboard=[[
+InlineKeyboardButton(text="🎉 Участвовать", callback_data=f"join:{gid}")
+ ]])
+msg = await message.answer(
+f"🎁 Конкурс!\n\n"
+f"Приз: {prize}\n"
+f"Длительность: {minutes} мин.\n"
+f"Окончание: {ends_at.strftime('%d.%m %H:%M')} UTC\n\n"
+f"Нажми кнопку, чтобы участвовать. Нужна пройденная капча.",
+reply_markup=kb,
+parse_mode="Markdown",
+)
+async with aiosqlite.connect(DB_PATH) as db:
+await db.execute(
+"UPDATE giveaways SET message_id = ? WHERE id = ?",
+(msg.message_id, gid),
+)
+await db.commit()
+
+asyncio.create_task(finish_giveaway(gid, message.chat.id, minutes))
+
+async def finish_giveaway(gid: int, chat_id: int, minutes: int):
+await asyncio.sleep(minutes * 60)
+
+async with aiosqlite.connect(DB_PATH) as db:
+# защита от повторного завершения
+async with db.execute(
+"SELECT finished, prize, message_id FROM giveaways WHERE id = ?", (gid,)
+) as cur:
+row = await cur.fetchone()
+if not row or row[0] == 1:
+return
+_, prize, msg_id = row
+
+async with db.execute(
+"SELECT user_id FROM participants WHERE giveaway_id = ?", (gid,)
+) as cur:
+participants = [r[0] for r in await cur.fetchall()]
+
+await db.execute("UPDATE giveaways SET finished = 1 WHERE id = ?", (gid,))
+await db.commit()
+
+if not participants:
+try:
+await bot.edit_message_text(
+f"😔 Конкурс на «{prize}» завершён — никто не участвовал.",
+chat_id=chat_id, message_id=msg_id,
+)
+except TelegramBadRequest:
+pass
+return
+
+winner = random.choice(participants)
+try:
+winner_member = await bot.get_chat_member(chat_id, winner)
+winner_name = winner_member.user.full_name
+winner_link = f"{winner_name}"
+except TelegramBadRequest:
+winner_link = f"{winner}"
+
+try:
+await bot.edit_message_text(
+f"🎉 Конкурс завершён!\n\n"
+f"Приз: {prize}\n"
+f"Участников: {len(participants)}\n\n"
+f"🏆 Победитель: {winner_link}",
+chat_id=chat_id, message_id=msg_id,
+parse_mode="Markdown",
+)
+except TelegramBadRequest as e:
+logging.error(f"Не отредактировал конкурс: {e}")
+
+@dp.callback_query(F.data.startswith("join:"))
+async def on_join_giveaway(callback: types.CallbackQuery):
+gid = int(callback.data.split(":")[1])
+uid = callback.from_user.id
+
+# конкурс ещё идёт?
+async with aiosqlite.connect(DB_PATH) as db:
+async with db.execute(
+"SELECT finished, chat_id FROM giveaways WHERE id = ?", (gid,)
+) as cur:
+row = await cur.fetchone()
+if not row or row[0] == 1:
+await callback.answer("⏰ Конкурс уже завершён.", show_alert=True)
+return
+chat_id = row[1]
+
+# капча пройдена и не устарела?
+if not await is_verified(uid):
+await callback.answer(
+"🤖 Сначала пройди капчу! Напиши /captcha в этом чате.",
+show_alert=True,
+)
+# автоматически предложим капчу
+await bot.send_message(
+chat_id,
+f"👋 {callback.from_user.full_name}, чтобы участвовать, пройди капчу.",
+)
+msg_id = await send_captcha(chat_id, callback.from_user)
+try:
+await bot.restrict_chat_member(
+chat_id, uid,
+permissions=ChatPermissions(can_send_messages=False),
+)
+except TelegramBadRequest:
+pass
+asyncio.create_task(captcha_timeout_task(chat_id, uid, msg_id))
+return
+
+# добавляем в участники
+async with aiosqlite.connect(DB_PATH) as db:
+try:
+await db.execute(
+"INSERT INTO participants (giveaway_id, user_id) VALUES (?, ?)",
+(gid, uid),
+)
+await db.commit()
+except aiosqlite.IntegrityError:
+await callback.answer("✅ Ты уже участвуешь!", show_alert=True)
+return
+
+await callback.answer("✅ Ты в списке участников! Удачи!", show_alert=False)
+
+─── СЕРВИСНЫЕ КОМАНДЫ ───────────────────────────────────────────────────────
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+await message.answer(
+"👋 Я бот-конкурсы с капчей.\n\n"
+"Для админов:\n"
+"/giveaway Приз — запустить конкурс на 60 мин.\n"
+"/giveaway Приз | 30 — на 30 минут.\n\n"
+"Для всех:\n"
+"/captcha — пройти капчу (раз в 3 недели).\n"
+"/giveaways — список активных конкурсов.",
+parse_mode="Markdown",
+)
+
+@dp.message(Command("captcha"))
+async def cmd_captcha(message: types.Message):
+if message.chat.type not in ("supergroup", "group"):
+await message.reply("Капча работает только в группах.")
+return
+if await is_verified(message.from_user.id):
+async with aiosqlite.connect(DB_PATH) as db:
+async with db.execute(
+"SELECT verified_at FROM captcha WHERE user_id = ?",
+(message.from_user.id,),
+) as cur:
+row = await cur.fetchone()
+next_time = datetime.fromisoformat(row[0]) + CAPTCHA_COOLDOWN
+left = next_time - datetime.now(timezone.utc)
+await message.reply(
+f"✅ Ты уже прошёл капчу. Повторно — через {humanize(left)}.",
+parse_mode="Markdown",
+)
+return
+try:
+await bot.restrict_chat_member(
+message.chat.id, message.from_user.id,
+permissions=ChatPermissions(can_send_messages=False),
+)
+except TelegramBadRequest:
+pass
+msg_id = await send_captcha(
+message.chat.id, message.from_user, reply_to=message.message_id
+)
+asyncio.create_task(
+captcha_timeout_task(message.chat.id, message.from_user.id, msg_id)
+)
+
+@dp.message(Command("giveaways"))
+async def cmd_giveaways(message: types.Message):
+now = datetime.now(timezone.utc).isoformat()
+async with aiosqlite.connect(DB_PATH) as db:
+async with db.execute(
+"SELECT id, prize, ends_at FROM giveaways "
+"WHERE chat_id = ? AND finished = 0 AND ends_at > ?",
+(message.chat.id, now),
+) as cur:
+rows = await cur.fetchall()
+if not rows:
+await message.reply("Сейчас активных конкурсов нет.")
+return
+lines = ["🎁 Активные конкурсы:\n"]
+for gid, prize, ends in rows:
+ends_dt = datetime.fromisoformat(ends)
+left = ends_dt - datetime.now(timezone.utc)
+lines.append(f"• #{gid} — {prize} (осталось {humanize(left)})")
+await message.reply("\n".join(lines), parse_mode="Markdown")
+
+─── ЗАПУСК ──────────────────────────────────────────────────────────────────
+async def main():
+await init_db()
+logging.info("БД готова, запускаю polling...")
+await dp.start_polling(bot)
+
+if name == "main":
+asyncio.run(main())
